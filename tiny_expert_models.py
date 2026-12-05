@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """PyTorch network definitions for a master and two routed specialists."""
 
 import torch
