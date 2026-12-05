@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """PyTorch network definitions for a master and two routed specialists."""
 
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -23,7 +24,10 @@ coffee cup door dog fish flower garden green hat home lake leaf light moon
 music night paper pencil phone rain red river road rock room shoe snow song
 star street sun table tea train tree
 """.split())
-EDIT_TOKENS = ("<remove>", "</remove>", "<stash>", "</stash>")
+EDIT_TOKENS = (
+    "<remove>", "</remove>", "<stash>", "</stash>",
+    "<stash_body>", "<folder>", "</folder>",
+)
 VOCABULARY = CONTROL + WORDS + EDIT_TOKENS
 TOKEN_ID = {token: i for i, token in enumerate(VOCABULARY)}
 
@@ -38,6 +42,9 @@ AGAIN_ID = TOKEN_ID["<again>"]
 GENERATION_IDS = ANSWER_IDS + [AGAIN_ID]
 REMOVE_ID = TOKEN_ID["<remove>"]
 STASH_ID = TOKEN_ID["<stash>"]
+STASH_BODY_ID = TOKEN_ID["<stash_body>"]
+FOLDER_ID = TOKEN_ID["<folder>"]
+FOLDER_END_ID = TOKEN_ID["</folder>"]
 SPAN_END_IDS = {
     REMOVE_ID: TOKEN_ID["</remove>"],
     STASH_ID: TOKEN_ID["</stash>"],
@@ -49,8 +56,13 @@ def encode(text):
     return [TOKEN_ID[token] for token in text.split()]
 
 
-def stash_span(folder, tokens):
-    """Write the complete span before publishing it in the stash folder."""
+def stash_span(folder, label, tokens):
+    """Save the span under a subfolder derived from its word-token label."""
+    name = "-".join(VOCABULARY[token] for token in label)
+    if len(name) > 120:
+        suffix = sha256(name.encode("utf-8")).hexdigest()[:16]
+        name = f"{name[:100]}-{suffix}"
+    folder = folder / name
     folder.mkdir(parents=True, exist_ok=True)
     text = " ".join(VOCABULARY[token] for token in tokens)
     with TemporaryDirectory(dir=folder) as staging:
@@ -101,10 +113,10 @@ class ExpertSystem(nn.Module):
         An <again> token requests another pass without adding a word to the
         answer. It counts toward max_new_tokens.
 
-        An edit span encloses temporary generated tokens. Closing it deletes
-        the span and markers from the next input. A stash span also saves its
-        contents to a file in stash_folder, when supplied. Edit tokens and
-        their contents count toward max_new_tokens.
+        <remove> text </remove> drops the span from the next input.
+        <stash> label <stash_body> text </stash> saves the text under the label
+        in stash_folder and leaves <folder> label </folder> in the next input.
+        Edit tokens and their contents count toward max_new_tokens.
         """
         device = self.master.embedding.weight.device
 
@@ -132,12 +144,19 @@ class ExpertSystem(nn.Module):
         opening_ids = [REMOVE_ID] if folder is None else [REMOVE_ID, STASH_ID]
         answer = []
         span = None
-        span_just_closed = False
+        stash_body_start = None
+        span_just_removed = False
         for _ in range(max_new_tokens):
             allowed = GENERATION_IDS
             if span is not None:
-                allowed = GENERATION_IDS + [SPAN_END_IDS[span[1]]]
-            elif not span_just_closed:
+                start, opening = span
+                if opening == STASH_ID and stash_body_start is None:
+                    allowed = ANSWER_IDS
+                    if len(context) > start + 1:
+                        allowed = ANSWER_IDS + [STASH_BODY_ID]
+                else:
+                    allowed = GENERATION_IDS + [SPAN_END_IDS[opening]]
+            elif not span_just_removed:
                 allowed = GENERATION_IDS + opening_ids
 
             scores = next_logits(self.master, context)
@@ -148,16 +167,22 @@ class ExpertSystem(nn.Module):
             if span is not None and token_id == SPAN_END_IDS[span[1]]:
                 start, opening = span
                 if opening == STASH_ID:
-                    stash_span(folder, context[start + 1:])
-                del context[start:]
+                    label = context[start + 1:stash_body_start - 1]
+                    stash_span(folder, label, context[stash_body_start:])
+                    context[start:] = [FOLDER_ID, *label, FOLDER_END_ID]
+                    stash_body_start = None
+                else:
+                    del context[start:]
+                    # The restored input could otherwise open the same span again.
+                    span_just_removed = True
                 span = None
-                # The restored input could otherwise open the same span again.
-                span_just_closed = True
                 continue
 
-            span_just_closed = False
+            span_just_removed = False
             if token_id in SPAN_END_IDS:
                 span = (len(context), token_id)
+            elif token_id == STASH_BODY_ID:
+                stash_body_start = len(context) + 1
             context.append(token_id)
             if span is None and token_id != AGAIN_ID:
                 answer.append(VOCABULARY[token_id])
