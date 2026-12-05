@@ -7,7 +7,7 @@ from torch import nn
 
 CONTROL = (
     "<pad>", "<master>", "<direct>", "<submodel_0>", "<submodel_1>",
-    "<reserved>",  # Retain this position to preserve token IDs and weight shapes.
+    "<again>",
     "<private>", "<reply>", "<answer>", "<end>",
 )
 WORDS = tuple("""
@@ -29,6 +29,8 @@ PLANS = {
 }
 PLAN_IDS = [TOKEN_ID[token] for token in PLANS]
 ANSWER_IDS = [TOKEN_ID["<end>"], *range(len(CONTROL), len(VOCABULARY))]
+AGAIN_ID = TOKEN_ID["<again>"]
+GENERATION_IDS = ANSWER_IDS + [AGAIN_ID]
 
 
 def encode(text):
@@ -74,6 +76,9 @@ class ExpertSystem(nn.Module):
         The route can select one specialist, which receives the whole question.
         The optional specialist_context mapping adds private tokens by name.
         The model's route logits decide whether to call a specialist.
+
+        An <again> token requests another pass without adding a word to the
+        answer. It counts toward max_new_tokens.
         """
         device = self.master.embedding.weight.device
 
@@ -100,9 +105,10 @@ class ExpertSystem(nn.Module):
         answer = []
         for _ in range(max_new_tokens):
             scores = next_logits(self.master, context)
-            token_id = ANSWER_IDS[scores[ANSWER_IDS].argmax().item()]
+            token_id = GENERATION_IDS[scores[GENERATION_IDS].argmax().item()]
             if token_id == TOKEN_ID["<end>"]:
                 break
             context.append(token_id)
-            answer.append(VOCABULARY[token_id])
+            if token_id != AGAIN_ID:
+                answer.append(VOCABULARY[token_id])
         return " ".join(answer), replies
