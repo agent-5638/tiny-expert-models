@@ -6,7 +6,7 @@ from torch import nn
 
 
 CONTROL = (
-    "<pad>", "<master>", "<direct>", "<math>", "<tech>", "<both>",
+    "<pad>", "<master>", "<direct>", "<submodel_0>", "<submodel_1>", "<both>",
     "<private>", "<reply>", "<answer>", "<end>",
 )
 WORDS = tuple("""
@@ -23,9 +23,9 @@ TOKEN_ID = {token: i for i, token in enumerate(VOCABULARY)}
 
 PLANS = {
     "<direct>": (),
-    "<math>": ("math",),
-    "<tech>": ("tech",),
-    "<both>": ("math", "tech"),
+    "<submodel_0>": ("submodel_0",),
+    "<submodel_1>": ("submodel_1",),
+    "<both>": ("submodel_0", "submodel_1"),
 }
 PLAN_IDS = [TOKEN_ID[token] for token in PLANS]
 ANSWER_IDS = [TOKEN_ID["<end>"], *range(len(CONTROL), len(VOCABULARY))]
@@ -59,8 +59,8 @@ class ExpertSystem(nn.Module):
         super().__init__()
         self.master = LanguageModel(64)
         self.specialists = nn.ModuleDict({
-            "math": LanguageModel(32),
-            "tech": LanguageModel(32),
+            "submodel_0": LanguageModel(32),
+            "submodel_1": LanguageModel(32),
         })
 
     def forward(self, tokens):
