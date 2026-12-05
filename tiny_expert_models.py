@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """PyTorch network definitions for a master and two routed specialists."""
 
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,12 +32,13 @@ EDIT_TOKENS = (
 VOCABULARY = CONTROL + WORDS + EDIT_TOKENS
 TOKEN_ID = {token: i for i, token in enumerate(VOCABULARY)}
 
-PLANS = {
-    "<direct>": (),
-    "<submodel_0>": ("submodel_0",),
-    "<submodel_1>": ("submodel_1",),
+CALL_TARGETS = {
+    TOKEN_ID["<submodel_0>"]: "submodel_0",
+    TOKEN_ID["<submodel_1>"]: "submodel_1",
 }
-PLAN_IDS = [TOKEN_ID[token] for token in PLANS]
+DIRECT_ID = TOKEN_ID["<direct>"]
+START_ANSWER_ID = TOKEN_ID["<answer>"]
+REPLY_ID = TOKEN_ID["<reply>"]
 ANSWER_IDS = [TOKEN_ID["<end>"], *(TOKEN_ID[word] for word in WORDS)]
 AGAIN_ID = TOKEN_ID["<again>"]
 GENERATION_IDS = ANSWER_IDS + [AGAIN_ID]
@@ -103,12 +105,15 @@ class ExpertSystem(nn.Module):
         return self.master(tokens)
 
     @torch.inference_mode()
-    def generate(self, question, specialist_context=None, max_new_tokens=16, *, stash_folder=None):
+    def generate(self, question, specialist_context=None, max_new_tokens=16, *,
+                 stash_folder=None, allow_direct=False):
         """Return (answer, replies) from trained weights and a tokenized question.
 
-        The route can select one specialist, which receives the whole question.
-        The optional specialist_context mapping adds private tokens by name.
-        The model's route logits decide whether to call a specialist.
+        Each selected specialist starts immediately. The master can select
+        another specialist or start the answer. The runtime collects replies
+        in call order before answer generation. Set allow_direct to permit
+        answering without first calling a specialist. Each receives the whole
+        question and any private tokens supplied in specialist_context.
 
         An <again> token requests another pass without adding a word to the
         answer. It counts toward max_new_tokens.
@@ -118,27 +123,45 @@ class ExpertSystem(nn.Module):
         in stash_folder and leaves <folder> label </folder> in the next input.
         Edit tokens and their contents count toward max_new_tokens.
         """
-        device = self.master.embedding.weight.device
-
         def next_logits(model, tokens):
+            device = model.embedding.weight.device
             return model(torch.tensor([tokens], device=device))[0, -1]
 
-        context = encode(question + " <master>")
-        scores = next_logits(self.master, context)
-        plan_id = PLAN_IDS[scores[PLAN_IDS].argmax().item()]
-        context.append(plan_id)
-
-        replies = {}
-        for name in PLANS[VOCABULARY[plan_id]]:
+        @torch.inference_mode()
+        def specialist_reply(name):
             prompt = question
             if specialist_context and name in specialist_context:
                 prompt += " <private> " + specialist_context[name]
-            reply_id = next_logits(self.specialists[name], encode(prompt)).argmax().item()
-            replies[name] = VOCABULARY[reply_id]
+            return next_logits(self.specialists[name], encode(prompt)).argmax().item()
 
-        if replies:
-            context.extend(encode("<reply> " + " ".join(replies.values())))
-        context.append(TOKEN_ID["<answer>"])
+        context = encode(question + " <master>")
+        remaining = list(CALL_TARGETS)
+        pending = {}
+        replies = {}
+        with ThreadPoolExecutor(max_workers=len(remaining)) as executor:
+            while remaining:
+                allowed = remaining.copy()
+                if pending:
+                    allowed.append(START_ANSWER_ID)
+                elif allow_direct:
+                    allowed.append(DIRECT_ID)
+                scores = next_logits(self.master, context)
+                call_id = allowed[scores[allowed].argmax().item()]
+                if call_id == START_ANSWER_ID:
+                    break
+                context.append(call_id)
+                if call_id == DIRECT_ID:
+                    break
+                remaining.remove(call_id)
+                pending[call_id] = executor.submit(specialist_reply, CALL_TARGETS[call_id])
+
+            if pending:
+                context.append(REPLY_ID)
+            for call_id, future in pending.items():
+                reply_id = future.result()
+                context.extend((call_id, reply_id))
+                replies[CALL_TARGETS[call_id]] = VOCABULARY[reply_id]
+        context.append(START_ANSWER_ID)
 
         folder = Path(stash_folder) if stash_folder is not None else None
         opening_ids = [REMOVE_ID] if folder is None else [REMOVE_ID, STASH_ID]
