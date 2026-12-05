@@ -6,7 +6,8 @@ from torch import nn
 
 
 CONTROL = (
-    "<pad>", "<master>", "<direct>", "<submodel_0>", "<submodel_1>", "<both>",
+    "<pad>", "<master>", "<direct>", "<submodel_0>", "<submodel_1>",
+    "<reserved>",  # Retain this position to preserve token IDs and weight shapes.
     "<private>", "<reply>", "<answer>", "<end>",
 )
 WORDS = tuple("""
@@ -25,7 +26,6 @@ PLANS = {
     "<direct>": (),
     "<submodel_0>": ("submodel_0",),
     "<submodel_1>": ("submodel_1",),
-    "<both>": ("submodel_0", "submodel_1"),
 }
 PLAN_IDS = [TOKEN_ID[token] for token in PLANS]
 ANSWER_IDS = [TOKEN_ID["<end>"], *range(len(CONTROL), len(VOCABULARY))]
@@ -71,9 +71,9 @@ class ExpertSystem(nn.Module):
     def generate(self, question, specialist_context=None, max_new_tokens=16):
         """Return (answer, replies) from trained weights and a tokenized question.
 
-        Each called specialist receives the whole question. The optional
-        specialist_context mapping adds private tokens by specialist name.
-        The model's route logits decide which specialists are called.
+        The route can select one specialist, which receives the whole question.
+        The optional specialist_context mapping adds private tokens by name.
+        The model's route logits decide whether to call a specialist.
         """
         device = self.master.embedding.weight.device
 
