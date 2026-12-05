@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """PyTorch network definitions for a master and two routed specialists."""
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
 import torch
 from torch import nn
 
@@ -19,7 +23,8 @@ coffee cup door dog fish flower garden green hat home lake leaf light moon
 music night paper pencil phone rain red river road rock room shoe snow song
 star street sun table tea train tree
 """.split())
-VOCABULARY = CONTROL + WORDS
+EDIT_TOKENS = ("<remove>", "</remove>", "<stash>", "</stash>")
+VOCABULARY = CONTROL + WORDS + EDIT_TOKENS
 TOKEN_ID = {token: i for i, token in enumerate(VOCABULARY)}
 
 PLANS = {
@@ -28,14 +33,30 @@ PLANS = {
     "<submodel_1>": ("submodel_1",),
 }
 PLAN_IDS = [TOKEN_ID[token] for token in PLANS]
-ANSWER_IDS = [TOKEN_ID["<end>"], *range(len(CONTROL), len(VOCABULARY))]
+ANSWER_IDS = [TOKEN_ID["<end>"], *(TOKEN_ID[word] for word in WORDS)]
 AGAIN_ID = TOKEN_ID["<again>"]
 GENERATION_IDS = ANSWER_IDS + [AGAIN_ID]
+REMOVE_ID = TOKEN_ID["<remove>"]
+STASH_ID = TOKEN_ID["<stash>"]
+SPAN_END_IDS = {
+    REMOVE_ID: TOKEN_ID["</remove>"],
+    STASH_ID: TOKEN_ID["</stash>"],
+}
 
 
 def encode(text):
     """Translate a space-separated sequence of known tokens into IDs."""
     return [TOKEN_ID[token] for token in text.split()]
+
+
+def stash_span(folder, tokens):
+    """Write the complete span before publishing it in the stash folder."""
+    folder.mkdir(parents=True, exist_ok=True)
+    text = " ".join(VOCABULARY[token] for token in tokens)
+    with TemporaryDirectory(dir=folder) as staging:
+        path = Path(staging) / "span.txt"
+        path.write_text(text + "\n", encoding="utf-8")
+        path.replace(folder / f"span-{uuid4().hex}.txt")
 
 
 class LanguageModel(nn.Module):
@@ -70,7 +91,7 @@ class ExpertSystem(nn.Module):
         return self.master(tokens)
 
     @torch.inference_mode()
-    def generate(self, question, specialist_context=None, max_new_tokens=16):
+    def generate(self, question, specialist_context=None, max_new_tokens=16, *, stash_folder=None):
         """Return (answer, replies) from trained weights and a tokenized question.
 
         The route can select one specialist, which receives the whole question.
@@ -79,6 +100,11 @@ class ExpertSystem(nn.Module):
 
         An <again> token requests another pass without adding a word to the
         answer. It counts toward max_new_tokens.
+
+        An edit span encloses temporary generated tokens. Closing it deletes
+        the span and markers from the next input. A stash span also saves its
+        contents to a file in stash_folder, when supplied. Edit tokens and
+        their contents count toward max_new_tokens.
         """
         device = self.master.embedding.weight.device
 
@@ -102,13 +128,37 @@ class ExpertSystem(nn.Module):
             context.extend(encode("<reply> " + " ".join(replies.values())))
         context.append(TOKEN_ID["<answer>"])
 
+        folder = Path(stash_folder) if stash_folder is not None else None
+        opening_ids = [REMOVE_ID] if folder is None else [REMOVE_ID, STASH_ID]
         answer = []
+        span = None
+        span_just_closed = False
         for _ in range(max_new_tokens):
+            allowed = GENERATION_IDS
+            if span is not None:
+                allowed = GENERATION_IDS + [SPAN_END_IDS[span[1]]]
+            elif not span_just_closed:
+                allowed = GENERATION_IDS + opening_ids
+
             scores = next_logits(self.master, context)
-            token_id = GENERATION_IDS[scores[GENERATION_IDS].argmax().item()]
+            token_id = allowed[scores[allowed].argmax().item()]
             if token_id == TOKEN_ID["<end>"]:
                 break
+
+            if span is not None and token_id == SPAN_END_IDS[span[1]]:
+                start, opening = span
+                if opening == STASH_ID:
+                    stash_span(folder, context[start + 1:])
+                del context[start:]
+                span = None
+                # The restored input could otherwise open the same span again.
+                span_just_closed = True
+                continue
+
+            span_just_closed = False
+            if token_id in SPAN_END_IDS:
+                span = (len(context), token_id)
             context.append(token_id)
-            if token_id != AGAIN_ID:
+            if span is None and token_id != AGAIN_ID:
                 answer.append(VOCABULARY[token_id])
         return " ".join(answer), replies
